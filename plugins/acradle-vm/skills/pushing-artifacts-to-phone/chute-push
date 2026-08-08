@@ -152,8 +152,8 @@ pair() {
       "$CHUTE_URL/v1/pair")" || die "cannot reach chute at $CHUTE_URL"
     [ "$http" = "201" ] || die "pairing request failed (HTTP $http): $(cat "$TMP")"
     resp="$(cat "$TMP")"
-    code="$(json_field "$resp" code)"
-    secret="$(json_field "$resp" poll_secret)"
+    code="$(json_field "$resp" code || true)"
+    secret="$(json_field "$resp" poll_secret || true)"
     { [ -n "$code" ] && [ -n "$secret" ]; } || die "unexpected pairing response"
     ( umask 077; printf '%s\n%s\n' "$code" "$secret" > "$PENDING_FILE" )
   fi
@@ -173,7 +173,7 @@ pair() {
       -H "X-Chute-Poll-Secret: $secret" "$CHUTE_URL/v1/pair/$code")" || http=000
     case "$http" in
       200)
-        tok="$(json_field "$(cat "$TMP")" token)"
+        tok="$(json_field "$(cat "$TMP")" token || true)"
         [ -n "$tok" ] || die "approved but no token in response"
         ( umask 077; printf '%s\n' "$tok" > "$TOKEN_FILE" )
         rm -f "$PENDING_FILE"
@@ -211,7 +211,7 @@ upload() {
   case "$http" in
     201|200)
       resp="$(cat "$TMP")"
-      vid="$(json_field "$resp" version_id)"
+      vid="$(json_field "$resp" version_id || true)"
       if [ "$http" = "200" ]; then
         echo "chute-push: already on the server (idempotent replay): $resp"
       else
