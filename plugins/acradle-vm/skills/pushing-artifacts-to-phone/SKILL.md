@@ -47,12 +47,13 @@ is not a failure: the code stays valid 24 h and a re-run resumes it.
 ## Relaying deep links
 
 Every successful push prints a `DEEP LINKS` block. **Relay it verbatim, as
-markdown** — the user taps *Open* or *Install* and lands in the app without
-waiting for the notification.
+markdown** — the user taps *Open* (and, for an APK, *Install*) and lands in
+the app without waiting for the notification.
 
 Never show the raw `chute://` URL. The links must render as the words *Open*
-and *Install*; a bare URL in your reply is a defect, not a style choice. Never
-compose one yourself either — copy the line the script printed.
+and, when present, *Install*; a bare URL in your reply is a defect, not a
+style choice. Never compose one yourself either — copy the line the script
+printed, whichever links it contains.
 
 The links only work on a phone with chute installed (0.1.4 or newer), which is
 the same phone the notification would reach, so there is no case where relaying

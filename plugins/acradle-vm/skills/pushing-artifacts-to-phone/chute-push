@@ -70,10 +70,17 @@ json_field() {
 # The one owner of the chute:// deep-link format in this language (chute's
 # docs/deep-links.md; the Kotlin side is ChuteLink). Emits finished markdown so
 # the agent relays a line verbatim rather than composing a URL — and so the raw
-# chute:// string is never shown to the user.
+# chute:// string is never shown to the user. Only .apk files get an Install
+# link: the app stops before installing anything else, so offering it for a
+# patch/screenshot/doc would be an action the user can't actually use.
 deep_link() {
-  local id="$1"
-  printf '[Open](chute://version/%s) · [Install](chute://version/%s?action=install)' "$id" "$id"
+  local id="$1" name="$2"
+  case "$name" in
+    *.[Aa][Pp][Kk])
+      printf '[Open](chute://version/%s) · [Install](chute://version/%s?action=install)' "$id" "$id" ;;
+    *)
+      printf '[Open](chute://version/%s)' "$id" ;;
+  esac
 }
 
 # GitHub fork-parent lookup using the credential already in git's store.
@@ -213,7 +220,7 @@ upload() {
       if [ -n "$vid" ]; then
         echo ""
         echo "DEEP LINKS (relay to the user verbatim, as markdown — never the raw URL):"
-        echo "  $(deep_link "$vid")"
+        echo "  $(deep_link "$vid" "$(basename "$FILE")")"
         echo ""
       fi
       ;;
