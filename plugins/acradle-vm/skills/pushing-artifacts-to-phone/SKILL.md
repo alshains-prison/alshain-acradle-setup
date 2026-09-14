@@ -1,6 +1,6 @@
 ---
 name: pushing-artifacts-to-phone
-description: Use when a build artifact or file — an APK, image, screenshot, document, specification, report, or binary — needs to reach the user, or when the user asks to send, push, or deliver a file or artefact to them or their phone.
+description: Use when a build artifact or file — an APK, image, screenshot, document, specification, report, or binary — needs to reach the user, or when the user asks to send, push, or deliver a file or artefact to them or their phone, including when several images, renders, or screenshots need to reach them as a set to be compared against each other.
 ---
 
 # Pushing Artifacts to the User's Phone (chute)
@@ -34,6 +34,38 @@ failure to the user — do not improvise another route.
 
 New kind of artifact → pick a new stable stream name and keep using it.
 Streams are created on first upload.
+
+## Several images to compare → one gallery, one push
+
+When the user needs to weigh images against each other — design explorations,
+before/after screenshots, a batch of renders — the deliverable is **one
+self-contained HTML file**, not one push per image. `gen-gallery` in this
+skill's directory builds it:
+
+```bash
+python3 "<this skill's directory>/gen-gallery" -o gallery.html \
+  --title "Home-screen explorations" "Round 1=docs/design/explore"
+bash "<this skill's directory>/chute-push" --stream screenshots gallery.html
+```
+
+Every image is inlined as a `data:` URL, so the page opens on a phone with no
+network and nothing to unpack, and tapping an image gives a full-screen viewer
+with pinch, double-tap and drag. Overview and per-image detail come from the
+same artifact, which is what a contact sheet and a pile of separate pushes each
+fail at from opposite directions.
+
+Captions are extracted from a sidecar `<image-stem>.md` or `.txt` beside each
+image: its `# heading` becomes the title, its opening paragraph the summary,
+and a section headed *bad at* / *weakness* / *costs* / *tradeoff* a highlighted
+caveat. What a sidecar does not state is left blank rather than invented — so
+write those sidecars as you produce the images, and the gallery captions itself.
+
+Add `--banner "MOCKUPS, NOT SCREENSHOTS"` when the images show something that
+does not exist yet, and `--max-width 2400` if the page lands over ~25 MB.
+`gen-gallery --help` has the rest.
+
+One image, or images the user has no reason to compare, still goes as a direct
+push.
 
 ## First push: pairing (one phone tap)
 

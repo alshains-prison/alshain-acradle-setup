@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""Build one self-contained HTML gallery from a set of images.
+
+Every image is inlined as a data: URL, so the result is a single file that
+works on a phone with no network and no unpacking. Captions are *extracted*
+from sidecar text files; where a field cannot be extracted the page shows
+nothing for it rather than a guess.
+
+    gen-gallery -o gallery.html renders/
+    gen-gallery -o g.html --title "Round 2" "Territories=explore/" "Palettes=palettes/"
+    gen-gallery -o g.html --banner "MOCKUPS, NOT SCREENSHOTS" mockups/
+
+Then push the one file:
+
+    chute-push --stream screenshots gallery.html
+
+Captions come from a sidecar `<image-stem>.md` or `.txt` beside each image:
+its first `# heading` becomes the title, its opening paragraph (or a
+`**Bold lead:** ...` line) becomes the summary, and a section headed
+"bad at" / "weakness" / "costs" / "tradeoff" becomes a highlighted caveat.
+No sidecar means just the filename — never an invented caption.
+
+Run with --help for all flags.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import html
+import mimetypes
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
+SIDECAR_SUFFIXES = (".md", ".txt")
+
+# Past this, a phone spends real time decoding base64. It is a warning, not a
+# refusal: the person running this knows their own images better than a default
+# does. --max-width downscales instead, when a downscaler is available.
+WARN_TOTAL_BYTES = 25_000_000
+
+
+# ---------------------------------------------------------------- extraction
+def squash(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def paragraphs(body: str) -> list[str]:
+    return [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
+
+
+def split_sections(md: str) -> list[tuple[str, str]]:
+    """[(heading, body)] for every ##/###/#### heading, in document order."""
+    out = []
+    parts = re.split(r"^(#{2,4})\s+(.+)$", md, flags=re.M)
+    for i in range(1, len(parts), 3):
+        out.append((parts[i + 1].strip(), parts[i + 2]))
+    return out
+
+
+def preamble(md: str) -> str:
+    return re.split(r"^#{2,4}\s+", md, maxsplit=1, flags=re.M)[0]
+
+
+_BOLD_LEAD = re.compile(r"^\*\*\s*([^*]{1,90}?)\s*\*\*\s*[:.—-]?\s*", re.S)
+_LIST_ITEM = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+|\*\*\d+[.)]\s*)")
+
+# Headings that mean "here is what is wrong with this one". Worth surfacing:
+# in a comparison, the stated weakness is usually what decides it.
+CAVEAT_HEADINGS = ("bad at", "weakness", "what it costs", "tradeoff", "trade-off",
+                   "drawback", "downside", "limitation")
+
+
+def extract_title(md: str) -> str | None:
+    m = re.search(r"^#\s+(.+)$", md, flags=re.M)
+    return squash(m.group(1)) if m else None
+
+
+def extract_summary(md: str) -> str | None:
+    """A bolded lead-in, else the first ordinary paragraph of the preamble."""
+    for para in paragraphs(preamble(md))[:6]:
+        if para.startswith("#"):
+            continue
+        m = _BOLD_LEAD.match(para)
+        if m:
+            rest = para[m.end():].strip()
+            if rest:
+                return squash(rest)
+            # a whole paragraph in bold is itself the statement
+            if para.startswith("**") and para.endswith("**") and para.count("**") == 2:
+                return squash(para[2:-2])
+        return squash(para)
+    return None
+
+
+def first_unit(body: str) -> str | None:
+    """First paragraph, or the first item of a leading list."""
+    ps = paragraphs(body)
+    if not ps:
+        return None
+    block = ps[0]
+    lines = block.split("\n")
+    if _LIST_ITEM.match(lines[0]):
+        kept = [lines[0]]
+        for ln in lines[1:]:
+            if _LIST_ITEM.match(ln):
+                break
+            kept.append(ln)
+        block = _LIST_ITEM.sub("", "\n".join(kept), count=1)
+        if block.count("**") % 2 == 1:
+            block = block[2:] if block.startswith("**") else "**" + block
+    return squash(block)
+
+
+def extract_caveat(md: str) -> tuple[str, str] | None:
+    for want in CAVEAT_HEADINGS:
+        for heading, body in split_sections(md):
+            if want in heading.lower():
+                unit = first_unit(body)
+                if unit:
+                    return squash(heading), unit
+    return None
+
+
+_ESCAPED_STAR = "\x00"
+
+
+def md_inline(text: str) -> str:
+    text = text.replace(r"\*", _ESCAPED_STAR)
+    text = html.escape(text, quote=False)
+    text = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
+    text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text, flags=re.S)
+    text = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", text)
+    return text.replace(_ESCAPED_STAR, "*")
+
+
+# ------------------------------------------------------------------ resizing
+def downscaler(max_width: int, src: pathlib.Path, dst: pathlib.Path) -> bool:
+    """Re-render/resize src to dst at max_width. False if no tool is available."""
+    if src.suffix.lower() == ".svg" and shutil.which("rsvg-convert"):
+        cmd = ["rsvg-convert", "-w", str(max_width), "-o", str(dst), str(src)]
+    elif shutil.which("magick"):
+        cmd = ["magick", str(src), "-resize", f"{max_width}x>", str(dst)]
+    elif shutil.which("convert"):
+        cmd = ["convert", str(src), "-resize", f"{max_width}x>", str(dst)]
+    else:
+        return False
+    subprocess.run(cmd, check=True)
+    return True
+
+
+# ---------------------------------------------------------------- collection
+class Entry:
+    def __init__(self, image: pathlib.Path, anchor: str, max_width: int | None,
+                 cache: pathlib.Path):
+        self.path = image
+        self.anchor = anchor
+        self.slug = image.stem
+        self.note = ""
+
+        src = image
+        if max_width:
+            cache.mkdir(parents=True, exist_ok=True)
+            out = cache / image.name
+            if not out.exists() or out.stat().st_mtime < image.stat().st_mtime:
+                if downscaler(max_width, image, out):
+                    src = out
+                    self.note = f"downscaled to {max_width}px for inlining"
+                else:
+                    self.note = "no downscaler available (install ImageMagick)"
+            else:
+                src = out
+                self.note = f"downscaled to {max_width}px for inlining"
+
+        self.bytes = src.read_bytes()
+        self.b64 = base64.b64encode(self.bytes).decode("ascii")
+        self.mime = mimetypes.guess_type(src.name)[0] or "application/octet-stream"
+
+        self.title = self.summary = None
+        self.caveat = None
+        self.sidecar = None
+        for suf in SIDECAR_SUFFIXES:
+            cand = image.with_suffix(suf)
+            if cand.exists():
+                md = cand.read_text(encoding="utf-8", errors="replace")
+                self.title = extract_title(md)
+                self.summary = extract_summary(md)
+                self.caveat = extract_caveat(md)
+                self.sidecar = cand.name
+                break
+        if not self.title:
+            self.title = self.slug
+
+
+def images_in(d: pathlib.Path) -> list[pathlib.Path]:
+    return sorted(p for p in d.iterdir()
+                  if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES)
+
+
+def collect(sources: list[str], max_width: int | None,
+            cache: pathlib.Path) -> list[dict]:
+    sections: list[dict] = []
+    loose: list[pathlib.Path] = []
+    for raw in sources:
+        name, _, spec = raw.partition("=")
+        if not spec:
+            name, spec = "", raw
+        p = pathlib.Path(spec)
+        if p.is_dir():
+            sections.append({"title": name or p.name, "images": images_in(p)})
+        elif p.is_file():
+            loose.append(p)
+        else:
+            sys.exit(f"gen-gallery: no such file or directory: {spec}")
+    if loose:
+        sections.insert(0, {"title": "", "images": loose})
+
+    out = []
+    seen = 0
+    for i, sec in enumerate(sections):
+        entries = []
+        for img in sec["images"]:
+            entries.append(Entry(img, f"i{seen}", max_width, cache))
+            seen += 1
+        out.append({"id": f"s{i}", "title": sec["title"], "entries": entries})
+    return out
+
+
+# ----------------------------------------------------------------- rendering
+CSS = """
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:#0f1216;color:#dfe3e8;
+  font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  padding:0 0 4rem}
+.wrap{max-width:900px;margin:0 auto;padding:0 14px}
+h1{font-size:1.45rem;line-height:1.25;margin:1.2rem 0 .3rem;font-weight:650;color:#f2f4f7}
+.sub{color:#98a1ac;font-size:.9rem;margin:0 0 1rem}
+.warn{border:1px solid #7a5a10;background:#2a1f08;color:#f2ce7a;
+  border-radius:8px;padding:.7rem .8rem;margin:1rem 0;font-size:.88rem;line-height:1.45}
+nav{border:1px solid #232a33;border-radius:8px;padding:.6rem .8rem;margin:1rem 0;background:#141920}
+nav h2{font-size:.78rem;letter-spacing:.09em;text-transform:uppercase;color:#8b95a1;margin:.2rem 0 .5rem}
+nav .chips{display:flex;flex-wrap:wrap;gap:.3rem;margin:.35rem 0 .2rem}
+nav .chips a{font:11px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  background:#1b222b;border:1px solid #2a323d;border-radius:4px;padding:.1rem .35rem;color:#9fb4c8;
+  text-decoration:none}
+nav .sec{font-size:.82rem;color:#c7ced6;margin:.5rem 0 0}
+section{margin:2.2rem 0 0;scroll-margin-top:8px}
+section>h2{font-size:1.1rem;margin:0 0 .3rem;color:#f2f4f7;border-top:1px solid #262e38;padding-top:1rem}
+article{margin:1.4rem 0;scroll-margin-top:8px}
+.kick{font:11px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  color:#7f8a96;letter-spacing:.06em}
+article h3{font-size:1rem;margin:.15rem 0 .35rem;color:#f2f4f7}
+.sum{font-size:.92rem;margin:.2rem 0 .6rem;color:#c7ced6}
+figure{margin:.5rem 0}
+figure img{width:100%;height:auto;display:block;border:1px solid #2a323d;border-radius:5px;
+  background:#000;cursor:zoom-in}
+figcaption{font-size:.72rem;color:#79838f;margin-top:.3rem}
+.caveat{border-left:3px solid #c06a3a;background:#1d1613;border-radius:0 6px 6px 0;
+  padding:.55rem .7rem;margin:.6rem 0 0;font-size:.88rem;line-height:1.5;color:#e4d3c8}
+.caveat .lbl{display:block;font:10px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  letter-spacing:.1em;text-transform:uppercase;color:#e08a54;margin-bottom:.25rem}
+.caveat code,.sum code{background:#232b34;border-radius:3px;padding:0 .2em;
+  font:.86em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.none{font-size:.8rem;color:#6f7883;font-style:italic;margin:.4rem 0 0}
+.top{display:inline-block;margin-top:.5rem;font-size:.78rem;color:#8fc6f0;text-decoration:none}
+footer{margin-top:2.5rem;border-top:1px solid #262e38;padding-top:1rem;
+  font-size:.78rem;color:#79838f}
+#lb{position:fixed;inset:0;background:#000;display:none;z-index:99;touch-action:none;
+  overscroll-behavior:contain}
+#lb.on{display:block}
+#lbstage{position:absolute;inset:0;overflow:hidden;display:flex;align-items:center;justify-content:center}
+#lbimg{max-width:100%;max-height:100%;transform-origin:0 0;will-change:transform;
+  -webkit-user-select:none;user-select:none}
+#lbbar{position:absolute;top:0;left:0;right:0;display:flex;align-items:center;gap:.5rem;
+  padding:.4rem .6rem;background:linear-gradient(#000c,#0000);z-index:2;font-size:.76rem;color:#c7ced6}
+#lbttl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#lb button{background:#1b222b;color:#dfe3e8;border:1px solid #39424e;border-radius:6px;
+  min-width:38px;height:34px;font-size:1rem;line-height:1;cursor:pointer}
+#lbhint{position:absolute;bottom:0;left:0;right:0;text-align:center;padding:.4rem;
+  font-size:.72rem;color:#8b95a1;background:linear-gradient(#0000,#000c);z-index:2}
+@media(min-width:700px){body{font-size:17px}}
+"""
+
+JS = r"""
+(function(){
+  var lb=document.getElementById('lb'), img=document.getElementById('lbimg'),
+      ttl=document.getElementById('lbttl'), stage=document.getElementById('lbstage'),
+      hint=document.getElementById('lbhint');
+  var MAX=12, sc=1, tx=0, ty=0;
+  var pts=new Map(), start=null, lastTap=0, tapTimer=null, moved=false;
+
+  // The image is centred by layout; transforms apply on top of that box, so
+  // every zoom calculation needs the box's untransformed viewport origin.
+  function origin(){
+    var r=stage.getBoundingClientRect();
+    return {x:r.left+img.offsetLeft, y:r.top+img.offsetTop,
+            w:img.offsetWidth, h:img.offsetHeight, vw:r.width, vh:r.height};
+  }
+  function clamp(){
+    var o=origin(), sw=o.w*sc, sh=o.h*sc;
+    if(sw<=o.vw) tx=(o.vw-sw)/2-o.x; else tx=Math.min(-o.x, Math.max(o.vw-sw-o.x, tx));
+    if(sh<=o.vh) ty=(o.vh-sh)/2-o.y; else ty=Math.min(-o.y, Math.max(o.vh-sh-o.y, ty));
+  }
+  function apply(){ clamp(); img.style.transform='translate('+tx+'px,'+ty+'px) scale('+sc+')'; }
+  function reset(){ sc=1; tx=0; ty=0; apply(); }
+  function zoomTo(ns,cx,cy,fsc,ftx,fty){
+    ns=Math.min(MAX,Math.max(1,ns));
+    var o=origin(), k=ns/fsc;
+    tx=(cx-o.x)-k*((cx-o.x)-ftx);
+    ty=(cy-o.y)-k*((cy-o.y)-fty);
+    sc=ns;
+    if(sc<=1.002){ sc=1; tx=0; ty=0; }
+    apply();
+  }
+  function open(src,label){
+    img.src=src; ttl.textContent=label; sc=1; tx=0; ty=0; img.style.transform='';
+    lb.classList.add('on'); document.body.style.overflow='hidden';
+    hint.textContent='Pinch, double-tap or scroll to zoom · drag to pan · tap to close';
+  }
+  function close(){
+    lb.classList.remove('on'); document.body.style.overflow='';
+    img.removeAttribute('src'); pts.clear(); start=null;
+  }
+  document.querySelectorAll('figure img').forEach(function(el){
+    el.addEventListener('click', function(){ open(el.src, el.getAttribute('data-label')||''); });
+  });
+  document.getElementById('lbclose').addEventListener('click', function(e){ e.stopPropagation(); close(); });
+  document.getElementById('lbreset').addEventListener('click', function(e){ e.stopPropagation(); reset(); });
+  document.addEventListener('keydown', function(e){
+    if(!lb.classList.contains('on')) return;
+    if(e.key==='Escape'){ close(); }
+    else if(e.key==='0'){ reset(); }
+    else if(e.key==='+'||e.key==='='){ var o=origin(); zoomTo(sc*1.4,o.vw/2,o.vh/2,sc,tx,ty); }
+    else if(e.key==='-'){ var q=origin(); zoomTo(sc/1.4,q.vw/2,q.vh/2,sc,tx,ty); }
+  });
+  stage.addEventListener('pointerdown', function(e){
+    if(e.target.tagName==='BUTTON') return;
+    stage.setPointerCapture(e.pointerId);
+    pts.set(e.pointerId,{x:e.clientX,y:e.clientY});
+    moved=false;
+    if(pts.size===2){
+      var p=Array.from(pts.values());
+      start={d:Math.hypot(p[0].x-p[1].x,p[0].y-p[1].y),
+             mx:(p[0].x+p[1].x)/2, my:(p[0].y+p[1].y)/2, sc:sc, tx:tx, ty:ty};
+    }
+  });
+  stage.addEventListener('pointermove', function(e){
+    if(!pts.has(e.pointerId)) return;
+    var prev=pts.get(e.pointerId);
+    pts.set(e.pointerId,{x:e.clientX,y:e.clientY});
+    if(Math.abs(e.clientX-prev.x)>2||Math.abs(e.clientY-prev.y)>2) moved=true;
+    if(pts.size>=2&&start){
+      var p=Array.from(pts.values());
+      var d=Math.hypot(p[0].x-p[1].x,p[0].y-p[1].y);
+      if(start.d>0) zoomTo(start.sc*(d/start.d), start.mx, start.my, start.sc, start.tx, start.ty);
+    } else if(pts.size===1&&sc>1){
+      tx+=e.clientX-prev.x; ty+=e.clientY-prev.y; apply();
+    }
+  });
+  stage.addEventListener('pointerup', function(e){
+    pts.delete(e.pointerId);
+    if(pts.size<2) start=null;
+    if(pts.size!==0||moved) return;
+    var now=Date.now();
+    if(now-lastTap<300){
+      clearTimeout(tapTimer); lastTap=0;
+      if(sc>1){ reset(); } else { zoomTo(3,e.clientX,e.clientY,sc,tx,ty); }
+    } else {
+      lastTap=now;
+      tapTimer=setTimeout(function(){ if(sc===1) close(); }, 310);
+    }
+  });
+  stage.addEventListener('pointercancel', function(e){ pts.delete(e.pointerId); start=null; });
+  stage.addEventListener('wheel', function(e){
+    e.preventDefault();
+    zoomTo(sc*(e.deltaY<0?1.15:1/1.15), e.clientX, e.clientY, sc, tx, ty);
+  }, {passive:false});
+  img.addEventListener('load', function(){ if(lb.classList.contains('on')) apply(); });
+  window.addEventListener('resize', function(){ if(lb.classList.contains('on')) apply(); });
+})();
+"""
+
+
+def render(sections: list[dict], title: str, blurb: str, banner: str) -> str:
+    total = sum(len(s["entries"]) for s in sections)
+    p: list[str] = []
+    a = p.append
+    a('<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">')
+    a('<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">')
+    a(f"<title>{html.escape(title)}</title>")
+    a(f"<style>{CSS}</style>\n</head>\n<body>")
+    a('<div class="wrap" id="top">')
+    a(f"<h1>{html.escape(title)}</h1>")
+    a(f'<p class="sub">{total} image{"s" if total != 1 else ""} — self-contained, '
+      "no network needed.</p>")
+    if blurb:
+        a(f'<p class="sub">{html.escape(blurb)}</p>')
+    if banner:
+        a(f'<div class="warn">{html.escape(banner)}</div>')
+
+    a("<nav><h2>Contents</h2>")
+    for s in sections:
+        if s["title"]:
+            a(f'<div class="sec">{html.escape(s["title"])} '
+              f'<span style="color:#6f7883">({len(s["entries"])})</span></div>')
+        a('<div class="chips">')
+        for e in s["entries"]:
+            a(f'<a href="#{e.anchor}">{html.escape(e.slug)}</a>')
+        a("</div>")
+    a("</nav>")
+
+    for s in sections:
+        a(f'<section id="{s["id"]}">')
+        if s["title"]:
+            a(f'<h2>{html.escape(s["title"])}</h2>')
+        for e in s["entries"]:
+            a(f'<article id="{e.anchor}">')
+            a(f'<div class="kick">{html.escape(e.slug)}</div>')
+            a(f"<h3>{md_inline(e.title)}</h3>")
+            if e.summary:
+                a(f'<p class="sum">{md_inline(e.summary)}</p>')
+            label = html.escape(e.slug, quote=True)
+            a("<figure>")
+            a(f'<img loading="lazy" alt="{label}" data-label="{label}" '
+              f'src="data:{e.mime};base64,{e.b64}">')
+            cap = "Tap the image to open it full-screen and zoom in."
+            if e.note:
+                cap += f" ({html.escape(e.note)})"
+            a(f"<figcaption>{cap}</figcaption>")
+            a("</figure>")
+            if e.caveat:
+                heading, text = e.caveat
+                a(f'<div class="caveat"><span class="lbl">{html.escape(heading)}</span>'
+                  f"{md_inline(text)}</div>")
+            elif not e.sidecar:
+                a('<p class="none">No sidecar notes accompany this image.</p>')
+            a('<a class="top" href="#top">&uarr; contents</a>')
+            a("</article>")
+        a("</section>")
+
+    a("<footer>Generated by <code>gen-gallery</code>. Captions are quoted from each "
+      "image&#8217;s sidecar notes; where a note did not state something, this page "
+      "leaves it blank rather than filling it in.</footer>")
+    a("</div>")
+    a('<div id="lb" role="dialog" aria-modal="true" aria-label="Full-screen image viewer">')
+    a('<div id="lbstage"><img id="lbimg" alt=""></div>')
+    a('<div id="lbbar"><span id="lbttl"></span>'
+      '<button id="lbreset" type="button" title="Reset zoom">&#8634;</button>'
+      '<button id="lbclose" type="button" title="Close">&times;</button></div>')
+    a('<div id="lbhint"></div>')
+    a("</div>")
+    a(f"<script>{JS}</script>")
+    a("</body>\n</html>")
+    return "\n".join(p)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Build one self-contained HTML gallery from images.",
+        epilog='A SOURCE is a directory (one section) or a file. Prefix with '
+               '"Name=" to title a section: gen-gallery "Round 1=explore/".')
+    ap.add_argument("sources", nargs="+", metavar="SOURCE")
+    ap.add_argument("-o", "--out", default="gallery.html", help="output file")
+    ap.add_argument("--title", default="Gallery", help="page title")
+    ap.add_argument("--blurb", default="", help="one line under the title")
+    ap.add_argument("--banner", default="",
+                    help="highlighted notice, e.g. 'MOCKUPS, NOT SCREENSHOTS'")
+    ap.add_argument("--max-width", type=int, metavar="PX",
+                    help="downscale wider images before inlining (needs ImageMagick, "
+                         "or rsvg-convert for SVG)")
+    args = ap.parse_args()
+
+    out = pathlib.Path(args.out)
+    cache = out.parent / ".gallery-cache"
+    sections = collect(args.sources, args.max_width, cache)
+    total = sum(len(s["entries"]) for s in sections)
+    if total == 0:
+        sys.exit("gen-gallery: no images found")
+
+    for s in sections:
+        head = s["title"] or "(files)"
+        print(f"{head}: {len(s['entries'])} image(s)")
+        for e in s["entries"]:
+            flags = []
+            if not e.sidecar:
+                flags.append("no-sidecar")
+            if not e.summary:
+                flags.append("no-summary")
+            if not e.caveat:
+                flags.append("no-caveat")
+            if e.note:
+                flags.append(e.note)
+            print(f"    {e.slug:28s} {len(e.bytes)/1024:8.0f} KiB  {' '.join(flags)}")
+
+    out.write_text(render(sections, args.title, args.blurb, args.banner), encoding="utf-8")
+    size = out.stat().st_size
+    print(f"\nwrote {out} — {size/1_000_000:.2f} MB, {total} images")
+    if size > WARN_TOTAL_BYTES:
+        print(f"WARNING: {size/1_000_000:.0f} MB is slow for a phone to decode. "
+              f"Re-run with --max-width 2400 to shrink it.", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
